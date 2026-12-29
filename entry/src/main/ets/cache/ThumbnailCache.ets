@@ -12,6 +12,7 @@ export class ThumbnailCache {
   private static instance: ThumbnailCache | null = null;
   private readonly directory: string;
   private generation: number = 0;
+  private readonly pendingWrites: Map<string, Promise<void>> = new Map<string, Promise<void>>();
   private readonly memory: LruCache<string, image.PixelMap> =
     new LruCache<string, image.PixelMap>(MEMORY_COUNT_LIMIT, MEMORY_BYTE_LIMIT);
   private readonly sessionLoaded: Set<string> = new Set<string>();
@@ -47,6 +48,12 @@ export class ThumbnailCache {
       return memoryValue;
     }
     if (ThumbnailCache.canUseDisk(url, this.sessionLoaded)) {
+      while (this.pendingWrites.has(url)) {
+        await this.pendingWrites.get(url);
+        if (token !== this.generation) {
+          return null;
+        }
+      }
       const diskValue: image.PixelMap | null = await this.loadDisk(url);
       if (diskValue !== null) {
         this.memory.set(url, diskValue, diskValue.getPixelBytesNumber());
@@ -63,7 +70,7 @@ export class ThumbnailCache {
       if (token !== this.generation) { pixelMap.release(); return null; }
       this.memory.set(url, pixelMap, pixelMap.getPixelBytesNumber());
       this.sessionLoaded.add(url);
-      this.writeBuffer(this.pathFor(url), response);
+      this.queueWrite(url, response, token);
       return pixelMap;
     } catch (_) {
       return null;
@@ -133,19 +140,33 @@ export class ThumbnailCache {
     }
   }
 
-  private writeBuffer(path: string, buffer: ArrayBuffer): void {
-    let file: fs.File | null = null;
-    try {
-      file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-      fs.writeSync(file.fd, buffer);
-    } catch (_) {
-    } finally {
-      if (file !== null) {
-        try {
-          fs.closeSync(file);
-        } catch (_) {
-        }
+  private queueWrite(url: string, buffer: ArrayBuffer, token: number): void {
+    // 同一 URL 串行写入，避免旧请求覆盖刷新后的缩略图。
+    const previous: Promise<void> = this.pendingWrites.get(url) ?? Promise.resolve();
+    const task: Promise<void> = previous.then((): Promise<void> =>
+      this.writeBuffer(this.pathFor(url), buffer, token)).catch((): void => {});
+    this.pendingWrites.set(url, task);
+    task.then((): void => {
+      if (this.pendingWrites.get(url) === task) {
+        this.pendingWrites.delete(url);
       }
+    });
+  }
+
+  private async writeBuffer(path: string, buffer: ArrayBuffer, token: number): Promise<void> {
+    if (token !== this.generation) {
+      return;
+    }
+    const file: fs.File = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try {
+      if (token !== this.generation) {
+        // clearAll 可能在 open 完成前已清空目录。
+        await fs.unlink(path);
+        return;
+      }
+      await fs.write(file.fd, buffer);
+    } finally {
+      await fs.close(file);
     }
   }
 

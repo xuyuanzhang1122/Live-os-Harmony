@@ -80,15 +80,15 @@ export struct BackupExportSheet {
     }
     let file: fs.File | null = null;
     try {
-      file = fs.openSync(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-      fs.writeSync(file.fd, pkg.toJson());
+      file = await fs.open(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      await fs.write(file.fd, pkg.toJson());
       this.localStatus = '本地备份文件已保存';
     } catch (error) {
       this.localError = `本地文件保存失败：${error instanceof Error ? error.message : `${error}`}`;
     } finally {
       if (file !== null) {
         try {
-          fs.closeSync(file);
+          await fs.close(file);
         } catch (_) {
         }
       }
